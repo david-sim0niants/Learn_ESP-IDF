@@ -2,9 +2,10 @@
 
 #include "st7735s-driver.h"
 
-#include "driver/gpio.h"
-#include "driver/spi_common.h"
-#include "driver/spi_master.h"
+#include <freertos/FreeRTOS.h>
+#include <driver/gpio.h>
+#include <driver/spi_common.h>
+#include <driver/spi_master.h>
 
 #define CLK_HZ (20 * 1000 * 1000)
 
@@ -45,7 +46,7 @@ void st7735s_init(void)
         .quadhd_io_num = -1,
         .max_transfer_sz = DATA_MAX_TRANSFER_SIZE,
     };
-    ESP_ERROR_CHECK(spi_bus_initialize(HSPI_HOST, &bus_config, SPI_DMA_CH_AUTO));
+    ESP_ERROR_CHECK(spi_bus_initialize(SPI3_HOST, &bus_config, SPI_DMA_CH_AUTO));
 
     spi_device_interface_config_t dev_config = {
         .clock_speed_hz = CLK_HZ,
@@ -54,7 +55,7 @@ void st7735s_init(void)
         .flags = SPI_DEVICE_HALFDUPLEX,
         .queue_size = 1,
     };
-    ESP_ERROR_CHECK(spi_bus_add_device(HSPI_HOST, &dev_config, &handle.spi));
+    ESP_ERROR_CHECK(spi_bus_add_device(SPI3_HOST, &dev_config, &handle.spi));
 
     ESP_ERROR_CHECK(gpio_set_direction(PIN_DC, GPIO_MODE_OUTPUT));
     ESP_ERROR_CHECK(gpio_set_direction(PIN_RST, GPIO_MODE_OUTPUT));
@@ -63,7 +64,7 @@ void st7735s_init(void)
 void st7735s_deinit(void)
 {
     spi_bus_remove_device(handle.spi);
-    spi_bus_free(HSPI_HOST);
+    spi_bus_free(SPI3_HOST);
 }
 
 static void spi_transfer(const void *data, size_t length, uint32_t flags)

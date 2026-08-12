@@ -1,5 +1,5 @@
 idf_component_register(
-    REQUIRES "driver" "misc"
     SRCS "st7735s-driver.c"
     INCLUDE_DIRS "include"
+    PRIV_REQUIRES esp_driver_gpio esp_driver_spi esp_driver_dac misc
 )

@@ -1,5 +1,5 @@
 idf_component_register(
-    REQUIRES "driver" "esp_timer" "wifi_ap" "common"
     SRCS "sonar.c"
     INCLUDE_DIRS "include"
+    PRIV_REQUIRES esp_driver_gpio esp_driver_dac esp_timer common
 )
