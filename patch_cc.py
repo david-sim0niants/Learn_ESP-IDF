@@ -11,13 +11,19 @@ REPLACE_FLAGS = {
     '-fstrict-volatile-bitfields': '',
     '-fno-tree-switch-conversion': '',
     '-fzero-init-padding-bits=all': '',
-    '-fno-malloc-dce': ''
+    '-fno-malloc-dce': '',
+    '-fno-shrink-wrap': '',
+    '-fstrict-volatile-bitfields': '',
+    '-fno-tree-switch-conversion': '',
+    '-fno-malloc-dce': '',
 }
+
 
 def fix_comm_args(comm: str):
     for old_f, new_f in REPLACE_FLAGS.items():
         comm = comm.replace(old_f, new_f)
     return comm
+
 
 def fix_compiler(comm: str):
     comm_splits = comm.split()
@@ -25,11 +31,12 @@ def fix_compiler(comm: str):
     for compiler in ['gcc', 'g++']:
         idx = curr_compiler.find(compiler)
         if idx == -1:
-            continue;
+            continue
         curr_compiler = curr_compiler[idx:]
 
     comm_splits[0] = curr_compiler
     return ' '.join(comm_splits)
+
 
 cc_file = Path("compile_commands.json")
 if not cc_file.exists():
