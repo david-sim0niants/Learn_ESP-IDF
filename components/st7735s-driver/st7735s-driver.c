@@ -8,6 +8,7 @@
 #include <esp_lcd_panel_commands.h>
 #include <esp_lcd_panel_interface.h>
 #include <esp_lcd_panel_io.h>
+#include <esp_log.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 
@@ -185,86 +186,116 @@ static esp_err_t st7735s_disp_sleep(esp_lcd_panel_t* panel, bool sleep)
     return ESP_OK;
 }
 
+static esp_err_t
+parse_rgb_order(const esp_lcd_panel_dev_config_t* config, uint8_t* madctl)
+{
+    switch (config->rgb_ele_order) {
+        case LCD_RGB_ELEMENT_ORDER_RGB:
+            *madctl = 0;
+            return ESP_OK;
+        case LCD_RGB_ELEMENT_ORDER_BGR:
+            *madctl = LCD_CMD_BGR_BIT;
+            return ESP_OK;
+        default:
+            ESP_LOGE(TAG, "unsupported RGB element order");
+            return ESP_ERR_NOT_SUPPORTED;
+    }
+}
+
+static esp_err_t parse_pixel_format(
+    const esp_lcd_panel_dev_config_t* config, uint8_t* colmod,
+    uint8_t* bits_per_pixel
+)
+{
+    switch (config->bits_per_pixel) {
+        case 12:
+            *colmod = 0x03;
+            *bits_per_pixel = 12;
+            return ESP_OK;
+        case 16:
+            *colmod = 0x05;
+            *bits_per_pixel = 16;
+            return ESP_OK;
+        case 18:
+            /* each component occupies the high 6 bits of a byte */
+            *colmod = 0x06;
+            *bits_per_pixel = 24;
+            return ESP_OK;
+        default:
+            ESP_LOGE(TAG, "unsupported bits per pixel");
+            return ESP_ERR_NOT_SUPPORTED;
+    }
+}
+
+static esp_err_t
+parse_config(struct st7735s* lcd, const esp_lcd_panel_dev_config_t* config)
+{
+    ESP_RETURN_ON_FALSE(
+        config->data_endian == LCD_RGB_DATA_ENDIAN_BIG, ESP_ERR_NOT_SUPPORTED,
+        TAG, "only big-endian color data is supported"
+    );
+    ESP_RETURN_ON_ERROR(parse_rgb_order(config, &lcd->madctl), TAG, "config");
+    ESP_RETURN_ON_ERROR(
+        parse_pixel_format(config, &lcd->colmod, &lcd->bits_per_pixel), TAG,
+        "config"
+    );
+
+    lcd->reset_gpio = config->reset_gpio_num;
+    lcd->reset_level = config->flags.reset_active_high;
+    return ESP_OK;
+}
+
+static esp_err_t setup_reset_gpio(gpio_num_t gpio)
+{
+    gpio_config_t io_conf = { .mode = GPIO_MODE_OUTPUT };
+
+    if (gpio < 0)
+        return ESP_OK;
+    io_conf.pin_bit_mask = 1ULL << gpio;
+    return gpio_config(&io_conf);
+}
+
+static void setup_ops(esp_lcd_panel_t* base)
+{
+    base->del = st7735s_del;
+    base->reset = st7735s_reset;
+    base->init = st7735s_init;
+    base->draw_bitmap = st7735s_draw_bitmap;
+    base->invert_color = st7735s_invert_color;
+    base->mirror = st7735s_mirror;
+    base->swap_xy = st7735s_swap_xy;
+    base->set_gap = st7735s_set_gap;
+    base->disp_on_off = st7735s_disp_on_off;
+    base->disp_sleep = st7735s_disp_sleep;
+}
+
 esp_err_t esp_lcd_new_panel_st7735s(
     esp_lcd_panel_io_handle_t io, const esp_lcd_panel_dev_config_t* config,
     esp_lcd_panel_handle_t* ret_panel
 )
 {
+    struct st7735s config_lcd = { 0 };
     struct st7735s* lcd;
-    esp_err_t ret = ESP_OK;
 
     ESP_RETURN_ON_FALSE(
         io && config && ret_panel, ESP_ERR_INVALID_ARG, TAG, "invalid argument"
     );
-    ESP_RETURN_ON_FALSE(
-        config->data_endian == LCD_RGB_DATA_ENDIAN_BIG, ESP_ERR_NOT_SUPPORTED,
-        TAG, "only big-endian color data is supported"
+    ESP_RETURN_ON_ERROR(parse_config(&config_lcd, config), TAG, "parse config");
+    ESP_RETURN_ON_ERROR(
+        setup_reset_gpio(config_lcd.reset_gpio), TAG, "reset gpio"
     );
 
-    lcd = calloc(1, sizeof(*lcd));
-    ESP_RETURN_ON_FALSE(lcd, ESP_ERR_NO_MEM, TAG, "no memory");
-
-    switch (config->rgb_ele_order) {
-        case LCD_RGB_ELEMENT_ORDER_RGB:
-            break;
-        case LCD_RGB_ELEMENT_ORDER_BGR:
-            lcd->madctl |= LCD_CMD_BGR_BIT;
-            break;
-        default:
-            ESP_GOTO_ON_FALSE(
-                false, ESP_ERR_NOT_SUPPORTED, err, TAG,
-                "unsupported RGB element order"
-            );
+    lcd = malloc(sizeof(*lcd));
+    if (! lcd) {
+        if (config_lcd.reset_gpio >= 0)
+            gpio_reset_pin(config_lcd.reset_gpio);
+        return ESP_ERR_NO_MEM;
     }
 
-    switch (config->bits_per_pixel) {
-        case 12:
-            lcd->colmod = 0x03;
-            lcd->bits_per_pixel = 12;
-            break;
-        case 16:
-            lcd->colmod = 0x05;
-            lcd->bits_per_pixel = 16;
-            break;
-        case 18:
-            /* each component occupies the high 6 bits of a byte */
-            lcd->colmod = 0x06;
-            lcd->bits_per_pixel = 24;
-            break;
-        default:
-            ESP_GOTO_ON_FALSE(
-                false, ESP_ERR_NOT_SUPPORTED, err, TAG,
-                "unsupported bits per pixel"
-            );
-    }
-
-    if (config->reset_gpio_num >= 0) {
-        gpio_config_t io_conf = {
-            .mode = GPIO_MODE_OUTPUT,
-            .pin_bit_mask = 1ULL << config->reset_gpio_num,
-        };
-        ESP_GOTO_ON_ERROR(gpio_config(&io_conf), err, TAG, "reset gpio");
-    }
-
+    *lcd = config_lcd;
     lcd->io = io;
-    lcd->reset_gpio = config->reset_gpio_num;
-    lcd->reset_level = config->flags.reset_active_high;
-
-    lcd->base.del = st7735s_del;
-    lcd->base.reset = st7735s_reset;
-    lcd->base.init = st7735s_init;
-    lcd->base.draw_bitmap = st7735s_draw_bitmap;
-    lcd->base.invert_color = st7735s_invert_color;
-    lcd->base.mirror = st7735s_mirror;
-    lcd->base.swap_xy = st7735s_swap_xy;
-    lcd->base.set_gap = st7735s_set_gap;
-    lcd->base.disp_on_off = st7735s_disp_on_off;
-    lcd->base.disp_sleep = st7735s_disp_sleep;
+    setup_ops(&lcd->base);
 
     *ret_panel = &lcd->base;
     return ESP_OK;
-
-err:
-    free(lcd);
-    return ret;
 }
