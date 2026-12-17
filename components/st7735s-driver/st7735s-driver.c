@@ -18,11 +18,55 @@
 #define RESET_DELAY_MS 120
 #define SLPOUT_DELAY_MS 120
 
+#define CMD_FRMCTR1 0xb1 /* frame rate, normal mode */
+#define CMD_FRMCTR2 0xb2 /* frame rate, idle mode */
+#define CMD_FRMCTR3 0xb3 /* frame rate, partial mode */
+#define CMD_INVCTR 0xb4  /* display inversion control */
+#define CMD_PWCTR1 0xc0
+#define CMD_PWCTR2 0xc1
+#define CMD_PWCTR3 0xc2
+#define CMD_PWCTR4 0xc3
+#define CMD_PWCTR5 0xc4
+#define CMD_VMCTR1 0xc5  /* VCOM */
+#define CMD_GMCTRP1 0xe0 /* positive gamma */
+#define CMD_GMCTRN1 0xe1 /* negative gamma */
+
+#define INIT_CMD(c, ...)                                                       \
+    {                                                                          \
+        .cmd = (c),                                                            \
+        .data = (const uint8_t[]){ __VA_ARGS__ },                              \
+        .data_bytes = sizeof((const uint8_t[]){ __VA_ARGS__ }),                \
+    }
+
+/* Sitronix reference init sequence for the ST7735S. */
+static const struct st7735s_init_cmd default_init_cmds[] = {
+    INIT_CMD(CMD_FRMCTR1, 0x05, 0x3c, 0x3c),
+    INIT_CMD(CMD_FRMCTR2, 0x05, 0x3c, 0x3c),
+    INIT_CMD(CMD_FRMCTR3, 0x05, 0x3c, 0x3c, 0x05, 0x3c, 0x3c),
+    INIT_CMD(CMD_INVCTR, 0x03),
+    INIT_CMD(CMD_PWCTR1, 0x28, 0x08, 0x04),
+    INIT_CMD(CMD_PWCTR2, 0xc0),
+    INIT_CMD(CMD_PWCTR3, 0x0d, 0x00),
+    INIT_CMD(CMD_PWCTR4, 0x8d, 0x2a),
+    INIT_CMD(CMD_PWCTR5, 0x8d, 0xee),
+    INIT_CMD(CMD_VMCTR1, 0x1a),
+    INIT_CMD(
+        CMD_GMCTRP1, 0x04, 0x22, 0x07, 0x0a, 0x2e, 0x30, 0x25, 0x2a, 0x28, 0x26,
+        0x2e, 0x3a, 0x00, 0x01, 0x03, 0x13
+    ),
+    INIT_CMD(
+        CMD_GMCTRN1, 0x04, 0x16, 0x06, 0x0d, 0x2d, 0x26, 0x23, 0x27, 0x27, 0x25,
+        0x2d, 0x3b, 0x00, 0x01, 0x04, 0x13
+    ),
+};
+
 static const char* TAG = "st7735s";
 
 struct st7735s {
     esp_lcd_panel_t base;
     esp_lcd_panel_io_handle_t io;
+    const struct st7735s_init_cmd* init_cmds;
+    size_t init_cmds_size;
     gpio_num_t reset_gpio;
     bool reset_level;
     int x_gap;
@@ -79,12 +123,28 @@ static esp_err_t st7735s_reset(esp_lcd_panel_t* panel)
     return ESP_OK;
 }
 
+static esp_err_t run_init_cmds(struct st7735s* lcd)
+{
+    for (size_t i = 0; i < lcd->init_cmds_size; ++i) {
+        const struct st7735s_init_cmd* c = &lcd->init_cmds[i];
+
+        ESP_RETURN_ON_ERROR(
+            esp_lcd_panel_io_tx_param(lcd->io, c->cmd, c->data, c->data_bytes),
+            TAG, "init cmd 0x%02x", c->cmd
+        );
+        if (c->delay_ms)
+            vTaskDelay(pdMS_TO_TICKS(c->delay_ms));
+    }
+    return ESP_OK;
+}
+
 static esp_err_t st7735s_init(esp_lcd_panel_t* panel)
 {
     struct st7735s* lcd = to_st7735s(panel);
 
     ESP_RETURN_ON_ERROR(tx_cmd(lcd, LCD_CMD_SLPOUT), TAG, "SLPOUT");
     vTaskDelay(pdMS_TO_TICKS(SLPOUT_DELAY_MS));
+    ESP_RETURN_ON_ERROR(run_init_cmds(lcd), TAG, "init cmds");
     ESP_RETURN_ON_ERROR(
         tx_cmd_u8(lcd, LCD_CMD_MADCTL, lcd->madctl), TAG, "MADCTL"
     );
@@ -239,6 +299,21 @@ parse_config(struct st7735s* lcd, const esp_lcd_panel_dev_config_t* config)
         parse_pixel_format(config, &lcd->colmod, &lcd->bits_per_pixel), TAG,
         "config"
     );
+
+    if (config->vendor_config) {
+        const struct st7735s_vendor_config* vc = config->vendor_config;
+
+        ESP_RETURN_ON_FALSE(
+            vc->init_cmds || ! vc->init_cmds_size, ESP_ERR_INVALID_ARG, TAG,
+            "init_cmds is NULL"
+        );
+        lcd->init_cmds = vc->init_cmds;
+        lcd->init_cmds_size = vc->init_cmds_size;
+    } else {
+        lcd->init_cmds = default_init_cmds;
+        lcd->init_cmds_size =
+            sizeof(default_init_cmds) / sizeof(default_init_cmds[0]);
+    }
 
     lcd->reset_gpio = config->reset_gpio_num;
     lcd->reset_level = config->flags.reset_active_high;

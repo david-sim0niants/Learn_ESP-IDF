@@ -94,17 +94,28 @@ static void lcd_deinit(esp_lcd_panel_handle_t panel, esp_lcd_panel_io_handle_t i
     spi_bus_free(LCD_HOST);
 }
 
+#define SQUARE_SIZE 30
+
+/*
+ * esp_lcd queues color transfers and returns before DMA is done, so the
+ * buffer must outlive the call: allocate once and keep it.
+ */
 static void lcd_draw_square(esp_lcd_panel_handle_t panel)
 {
-    const int size = 30;
-    uint16_t* buf = heap_caps_malloc(size * size * 2, MALLOC_CAP_DMA);
+    static uint16_t* buf;
 
-    assert(buf);
-    for (int i = 0; i < size * size; ++i)
-        buf[i] = 0x1f00; /* blue (0x001f) in big-endian */
+    if (! buf) {
+        buf = heap_caps_malloc(
+            SQUARE_SIZE * SQUARE_SIZE * sizeof(*buf), MALLOC_CAP_DMA
+        );
+        assert(buf);
+        for (int i = 0; i < SQUARE_SIZE * SQUARE_SIZE; ++i)
+            buf[i] = 0x1f00; /* blue (0x001f) in big-endian */
+    }
 
-    ESP_ERROR_CHECK(esp_lcd_panel_draw_bitmap(panel, 1, 1, 1 + size, 1 + size, buf));
-    free(buf);
+    ESP_ERROR_CHECK(esp_lcd_panel_draw_bitmap(
+        panel, 1, 1, 1 + SQUARE_SIZE, 1 + SQUARE_SIZE, buf
+    ));
 }
 
 void app_main(void)
