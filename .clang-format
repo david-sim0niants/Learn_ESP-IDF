@@ -1,0 +1,23 @@
+---
+Language: Cpp
+BasedOnStyle: LLVM
+AllowShortFunctionsOnASingleLine: false
+BreakBeforeBraces: Custom
+BraceWrapping:
+  AfterCaseLabel: true
+  AfterFunction: true
+BreakStringLiterals: false
+AlwaysBreakTemplateDeclarations: Yes
+IndentGotoLabels: false
+IndentCaseLabels: true
+IndentWidth: 4
+PointerAlignment: Left
+SortIncludes: CaseSensitive
+SortUsingDeclarations: Never
+SpaceAfterLogicalNot: true
+SpaceAfterTemplateKeyword: false
+SpacesInAngles: Leave
+TabWidth: 4
+UseTab: Never
+Cpp11BracedListStyle: false
+AlignAfterOpenBracket: BlockIndent

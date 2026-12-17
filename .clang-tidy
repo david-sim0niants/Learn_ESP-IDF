@@ -1,0 +1,42 @@
+Checks: |
+  -*,readability-identifier-naming,
+  google-explicit-constructor
+
+CheckOptions:
+  - key: readability-identifier-naming.VariableCase
+    value: lower_case
+  - key: readability-identifier-naming.ParameterCase
+    value: lower_case
+  - key: readability-identifier-naming.LocalVariableCase
+    value: lower_case
+  - key: readability-identifier-naming.GlobalVariableCase
+    value: lower_case
+  # ESP-IDF log tag idiom
+  - key: readability-identifier-naming.GlobalVariableIgnoredRegexp
+    value: '^TAG$'
+  - key: readability-identifier-naming.StaticVariableCase
+    value: lower_case
+  - key: readability-identifier-naming.MemberCase
+    value: lower_case
+
+  - key: readability-identifier-naming.FunctionCase
+    value: lower_case
+
+  # Types: Linux style, plain lower_case (struct foo_bar, enum foo_mode)
+  - key: readability-identifier-naming.StructCase
+    value: lower_case
+  - key: readability-identifier-naming.UnionCase
+    value: lower_case
+  - key: readability-identifier-naming.TypedefCase
+    value: lower_case
+  - key: readability-identifier-naming.EnumCase
+    value: lower_case
+
+  - key: readability-identifier-naming.EnumConstantCase
+    value: UPPER_CASE
+
+  - key: readability-identifier-naming.MacroDefinitionCase
+    value: UPPER_CASE
+  # Linux-style lowercase function-like macros (container_of, likely, ...)
+  - key: readability-identifier-naming.MacroDefinitionIgnoredRegexp
+    value: '^[a-z][a-z0-9_]*$'
