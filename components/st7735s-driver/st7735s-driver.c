@@ -1,243 +1,270 @@
-#include <stdio.h>
-
 #include "st7735s-driver.h"
 
-#include <freertos/FreeRTOS.h>
+#include <stdlib.h>
+#include <sys/cdefs.h>
+
 #include <driver/gpio.h>
-#include <driver/spi_common.h>
-#include <driver/spi_master.h>
+#include <esp_check.h>
+#include <esp_lcd_panel_commands.h>
+#include <esp_lcd_panel_interface.h>
+#include <esp_lcd_panel_io.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 
-#define CLK_HZ (20 * 1000 * 1000)
+#define container_of(ptr, type, member) __containerof(ptr, type, member)
 
-#define PIN_SDA GPIO_NUM_13
-#define PIN_SCL GPIO_NUM_14
-#define PIN_RST GPIO_NUM_26
-#define PIN_CS  GPIO_NUM_32
-#define PIN_DC  GPIO_NUM_25
+/* Datasheet: wait 120 ms after reset / sleep-out before the next command. */
+#define RESET_DELAY_MS 120
+#define SLPOUT_DELAY_MS 120
 
-#define DC_COMM 0
-#define DC_DATA 1
+static const char* TAG = "st7735s";
 
-#define DATA_MAX_TRANSFER_SIZE 4096
-#define DATA_TRANSFER_CHUNK_SIZE 4092
-
-#define CMD_COLMOD 0x3A
-#define CMD_CASET 0x2A
-#define CMD_RASET 0x2B
-#define CMD_RAMWR 0x2C
-
-static struct {
-    spi_device_handle_t spi;
-    st7735s_AddressWindow cur_win;
-    st7735s_ColorMode cur_colmod;
-} handle = {
-    .spi = NULL,
-    .cur_win = {{0, 0}, {0, 0}},
-    .cur_colmod = st7735s_COLMOD_NONE
+struct st7735s {
+    esp_lcd_panel_t base;
+    esp_lcd_panel_io_handle_t io;
+    gpio_num_t reset_gpio;
+    bool reset_level;
+    int x_gap;
+    int y_gap;
+    uint8_t bits_per_pixel; /* bits per pixel in the framebuffer */
+    uint8_t madctl;
+    uint8_t colmod;
 };
 
-void st7735s_init(void)
+static inline struct st7735s* to_st7735s(esp_lcd_panel_t* panel)
 {
-    spi_bus_config_t bus_config = {
-        .miso_io_num = -1,
-        .mosi_io_num = PIN_SDA,
-        .sclk_io_num = PIN_SCL,
-        .quadwp_io_num = -1,
-        .quadhd_io_num = -1,
-        .max_transfer_sz = DATA_MAX_TRANSFER_SIZE,
-    };
-    ESP_ERROR_CHECK(spi_bus_initialize(SPI3_HOST, &bus_config, SPI_DMA_CH_AUTO));
-
-    spi_device_interface_config_t dev_config = {
-        .clock_speed_hz = CLK_HZ,
-        .mode = 0,
-        .spics_io_num = PIN_CS,
-        .flags = SPI_DEVICE_HALFDUPLEX,
-        .queue_size = 1,
-    };
-    ESP_ERROR_CHECK(spi_bus_add_device(SPI3_HOST, &dev_config, &handle.spi));
-
-    ESP_ERROR_CHECK(gpio_set_direction(PIN_DC, GPIO_MODE_OUTPUT));
-    ESP_ERROR_CHECK(gpio_set_direction(PIN_RST, GPIO_MODE_OUTPUT));
+    return container_of(panel, struct st7735s, base);
 }
 
-void st7735s_deinit(void)
+static esp_err_t tx_cmd(struct st7735s* lcd, int cmd)
 {
-    spi_bus_remove_device(handle.spi);
-    spi_bus_free(SPI3_HOST);
+    return esp_lcd_panel_io_tx_param(lcd->io, cmd, NULL, 0);
 }
 
-static void spi_transfer(const void *data, size_t length, uint32_t flags)
+static esp_err_t tx_cmd_u8(struct st7735s* lcd, int cmd, uint8_t val)
 {
-    spi_transaction_t t = {
-        .length = length,
-        .tx_buffer = data,
-        .flags = flags,
-    };
-    ESP_ERROR_CHECK(spi_device_transmit(handle.spi, &t));
+    return esp_lcd_panel_io_tx_param(lcd->io, cmd, &val, 1);
 }
 
-static inline void set_command()
+static esp_err_t tx_addr_set(struct st7735s* lcd, int cmd, int start, int end)
 {
-    ESP_ERROR_CHECK(gpio_set_level(PIN_DC, DC_COMM));
+    uint8_t data[] = { start >> 8, start & 0xff, end >> 8, end & 0xff };
+
+    return esp_lcd_panel_io_tx_param(lcd->io, cmd, data, sizeof(data));
 }
 
-static inline void set_data()
+static esp_err_t st7735s_del(esp_lcd_panel_t* panel)
 {
-    ESP_ERROR_CHECK(gpio_set_level(PIN_DC, DC_DATA));
-}
+    struct st7735s* lcd = to_st7735s(panel);
 
-static void send_cmd(uint8_t cmd)
-{
-    set_command();
-    spi_transfer(&cmd, 8, 0);
-}
-
-static void send_cmd_expect_data(uint8_t cmd)
-{
-    set_command();
-    spi_transfer(&cmd, 8, SPI_TRANS_CS_KEEP_ACTIVE);
-}
-
-static void send_data(const void *data, const size_t size)
-{
-    set_data();
-    for (size_t tx_size = 0; tx_size < size; tx_size += DATA_TRANSFER_CHUNK_SIZE) {
-        if (tx_size + DATA_TRANSFER_CHUNK_SIZE < size)
-            spi_transfer(data + tx_size, DATA_TRANSFER_CHUNK_SIZE * 8, SPI_TRANS_CS_KEEP_ACTIVE);
-        else
-            spi_transfer(data + tx_size, (size - tx_size) * 8, 0);
-    }
-}
-
-static inline void run(uint8_t cmd, const void *data, size_t length)
-{
-    spi_device_acquire_bus(handle.spi, portMAX_DELAY);
-    send_cmd_expect_data(cmd);
-    send_data(data, length);
-    spi_device_release_bus(handle.spi);
-}
-
-static inline uint8_t get_colmod_code(st7735s_ColorMode colmod)
-{
-    switch (colmod) {
-    case st7735s_COLMOD_NONE:
-        return 0;
-    case st7735s_RGB565:
-        return 5;
-    default:
-        abort();
-        __builtin_unreachable();
-    }
-}
-
-void st7735s_display_random(void)
-{
-    st7735s_AddressWindow win = {
-        .rows = {
-            .start = 1,
-            .end = 127,
-        },
-        .cols = {
-            .start = 1,
-            .end = 127,
-        }
-    };
-
-    size_t nr_cells = st7735s_get_window_cell_count(&win);
-    uint16_t *buffer = malloc(nr_cells * 2);
-    for (int i = 0; i < nr_cells; ++i)
-        buffer[i] = 0x001F;
-
-    while (true) {
-        printf("=============== SOFTWARE RESET ================\n");
-        send_cmd(0x01); // Software reset
-        vTaskDelay(pdMS_TO_TICKS(150));
-
-        printf("=============== SLEEP OUT ================\n");
-        send_cmd(0x11); // Sleep out
-        vTaskDelay(pdMS_TO_TICKS(200));
-
-        printf("=============== DISPLAY ON ================\n");
-        send_cmd(0x29); // Display on
-        vTaskDelay(pdMS_TO_TICKS(200));
-
-        st7735s_set_color_mode(st7735s_RGB565);
-        st7735s_draw(win, buffer);
-        vTaskDelay(pdMS_TO_TICKS(2000));
-    }
-}
-
-esp_err_t st7735s_reset()
-{
-    esp_err_t e = gpio_set_level(PIN_RST, 0);
-    if (e != ESP_OK)
-        return e;
-    vTaskDelay(pdMS_TO_TICKS(10));
-
-    e = gpio_set_level(PIN_RST, 1);
-    if (e != ESP_OK)
-        return e;
-    vTaskDelay(pdMS_TO_TICKS(10));
-
+    if (lcd->reset_gpio >= 0)
+        gpio_reset_pin(lcd->reset_gpio);
+    free(lcd);
     return ESP_OK;
 }
 
-esp_err_t st7735s_set_color_mode(st7735s_ColorMode mode)
+static esp_err_t st7735s_reset(esp_lcd_panel_t* panel)
 {
-    uint8_t colmod_code = get_colmod_code(mode);
-    if (colmod_code == 0)
-        return ESP_ERR_INVALID_ARG;
+    struct st7735s* lcd = to_st7735s(panel);
 
-    handle.cur_colmod = mode;
-    run(CMD_COLMOD, &colmod_code, 1);
-
+    if (lcd->reset_gpio >= 0) {
+        gpio_set_level(lcd->reset_gpio, lcd->reset_level);
+        vTaskDelay(pdMS_TO_TICKS(10));
+        gpio_set_level(lcd->reset_gpio, ! lcd->reset_level);
+    } else {
+        ESP_RETURN_ON_ERROR(tx_cmd(lcd, LCD_CMD_SWRESET), TAG, "SWRESET");
+    }
+    vTaskDelay(pdMS_TO_TICKS(RESET_DELAY_MS));
     return ESP_OK;
 }
 
-void st7735s_draw(st7735s_AddressWindow window, const void *data)
+static esp_err_t st7735s_init(esp_lcd_panel_t* panel)
 {
-    st7735s_set_window(&window);
-    st7735s_write_data(data);
+    struct st7735s* lcd = to_st7735s(panel);
+
+    ESP_RETURN_ON_ERROR(tx_cmd(lcd, LCD_CMD_SLPOUT), TAG, "SLPOUT");
+    vTaskDelay(pdMS_TO_TICKS(SLPOUT_DELAY_MS));
+    ESP_RETURN_ON_ERROR(
+        tx_cmd_u8(lcd, LCD_CMD_MADCTL, lcd->madctl), TAG, "MADCTL"
+    );
+    ESP_RETURN_ON_ERROR(
+        tx_cmd_u8(lcd, LCD_CMD_COLMOD, lcd->colmod), TAG, "COLMOD"
+    );
+    return ESP_OK;
 }
 
-void st7735s_set_window(st7735s_AddressWindow *window)
+static esp_err_t st7735s_draw_bitmap(
+    esp_lcd_panel_t* panel, int x_start, int y_start, int x_end, int y_end,
+    const void* color_data
+)
 {
-    st7735s_set_cas(window->cols);
-    st7735s_set_ras(window->rows);
+    struct st7735s* lcd = to_st7735s(panel);
+    size_t len;
+
+    ESP_RETURN_ON_FALSE(
+        x_start < x_end && y_start < y_end, ESP_ERR_INVALID_ARG, TAG,
+        "invalid window"
+    );
+
+    x_start += lcd->x_gap;
+    x_end += lcd->x_gap;
+    y_start += lcd->y_gap;
+    y_end += lcd->y_gap;
+
+    ESP_RETURN_ON_ERROR(
+        tx_addr_set(lcd, LCD_CMD_CASET, x_start, x_end - 1), TAG, "CASET"
+    );
+    ESP_RETURN_ON_ERROR(
+        tx_addr_set(lcd, LCD_CMD_RASET, y_start, y_end - 1), TAG, "RASET"
+    );
+
+    len =
+        (size_t)(x_end - x_start) * (y_end - y_start) * lcd->bits_per_pixel / 8;
+    ESP_RETURN_ON_ERROR(
+        esp_lcd_panel_io_tx_color(lcd->io, LCD_CMD_RAMWR, color_data, len), TAG,
+        "RAMWR"
+    );
+    return ESP_OK;
 }
 
-void st7735s_write_data(const void *data)
+static esp_err_t st7735s_invert_color(esp_lcd_panel_t* panel, bool invert)
 {
-    run(CMD_RAMWR, data, st7735s_get_current_expected_data_size());
+    return tx_cmd(to_st7735s(panel), invert ? LCD_CMD_INVON : LCD_CMD_INVOFF);
 }
 
-static void run_aset_cmd(char type, st7735s_AddressSet as)
+static esp_err_t
+st7735s_update_madctl(struct st7735s* lcd, uint8_t mask, bool set)
 {
-    uint8_t data[] = {
-        as.start >> 8,
-        as.start & 0xFF,
-        as.end >> 8,
-        as.end & 0xFF,
-    };
-    run(type == 'c' ? CMD_CASET : CMD_RASET, data, sizeof(data));
+    if (set)
+        lcd->madctl |= mask;
+    else
+        lcd->madctl &= ~mask;
+    return tx_cmd_u8(lcd, LCD_CMD_MADCTL, lcd->madctl);
 }
 
-void st7735s_set_cas(st7735s_AddressSet cas)
+static esp_err_t
+st7735s_mirror(esp_lcd_panel_t* panel, bool mirror_x, bool mirror_y)
 {
-    assert(st7735s_is_valid_address_set(cas));
-    handle.cur_win.cols = cas;
-    run_aset_cmd('c', cas);
+    struct st7735s* lcd = to_st7735s(panel);
+
+    lcd->madctl &= ~(LCD_CMD_MX_BIT | LCD_CMD_MY_BIT);
+    if (mirror_x)
+        lcd->madctl |= LCD_CMD_MX_BIT;
+    if (mirror_y)
+        lcd->madctl |= LCD_CMD_MY_BIT;
+    return tx_cmd_u8(lcd, LCD_CMD_MADCTL, lcd->madctl);
 }
 
-void st7735s_set_ras(st7735s_AddressSet ras)
+static esp_err_t st7735s_swap_xy(esp_lcd_panel_t* panel, bool swap)
 {
-    assert(st7735s_is_valid_address_set(ras));
-    handle.cur_win.rows = ras;
-    run_aset_cmd('r', ras);
+    return st7735s_update_madctl(to_st7735s(panel), LCD_CMD_MV_BIT, swap);
 }
 
-size_t st7735s_get_current_expected_data_size(void)
+static esp_err_t st7735s_set_gap(esp_lcd_panel_t* panel, int x_gap, int y_gap)
 {
-    return st7735s_calc_expected_bufsize(&handle.cur_win, handle.cur_colmod);
+    struct st7735s* lcd = to_st7735s(panel);
+
+    lcd->x_gap = x_gap;
+    lcd->y_gap = y_gap;
+    return ESP_OK;
+}
+
+static esp_err_t st7735s_disp_on_off(esp_lcd_panel_t* panel, bool on)
+{
+    return tx_cmd(to_st7735s(panel), on ? LCD_CMD_DISPON : LCD_CMD_DISPOFF);
+}
+
+static esp_err_t st7735s_disp_sleep(esp_lcd_panel_t* panel, bool sleep)
+{
+    struct st7735s* lcd = to_st7735s(panel);
+
+    ESP_RETURN_ON_ERROR(
+        tx_cmd(lcd, sleep ? LCD_CMD_SLPIN : LCD_CMD_SLPOUT), TAG, "SLPIN/OUT"
+    );
+    vTaskDelay(pdMS_TO_TICKS(SLPOUT_DELAY_MS));
+    return ESP_OK;
+}
+
+esp_err_t esp_lcd_new_panel_st7735s(
+    esp_lcd_panel_io_handle_t io, const esp_lcd_panel_dev_config_t* config,
+    esp_lcd_panel_handle_t* ret_panel
+)
+{
+    struct st7735s* lcd;
+    esp_err_t ret = ESP_OK;
+
+    ESP_RETURN_ON_FALSE(
+        io && config && ret_panel, ESP_ERR_INVALID_ARG, TAG, "invalid argument"
+    );
+    ESP_RETURN_ON_FALSE(
+        config->data_endian == LCD_RGB_DATA_ENDIAN_BIG, ESP_ERR_NOT_SUPPORTED,
+        TAG, "only big-endian color data is supported"
+    );
+
+    lcd = calloc(1, sizeof(*lcd));
+    ESP_RETURN_ON_FALSE(lcd, ESP_ERR_NO_MEM, TAG, "no memory");
+
+    switch (config->rgb_ele_order) {
+        case LCD_RGB_ELEMENT_ORDER_RGB:
+            break;
+        case LCD_RGB_ELEMENT_ORDER_BGR:
+            lcd->madctl |= LCD_CMD_BGR_BIT;
+            break;
+        default:
+            ESP_GOTO_ON_FALSE(
+                false, ESP_ERR_NOT_SUPPORTED, err, TAG,
+                "unsupported RGB element order"
+            );
+    }
+
+    switch (config->bits_per_pixel) {
+        case 12:
+            lcd->colmod = 0x03;
+            lcd->bits_per_pixel = 12;
+            break;
+        case 16:
+            lcd->colmod = 0x05;
+            lcd->bits_per_pixel = 16;
+            break;
+        case 18:
+            /* each component occupies the high 6 bits of a byte */
+            lcd->colmod = 0x06;
+            lcd->bits_per_pixel = 24;
+            break;
+        default:
+            ESP_GOTO_ON_FALSE(
+                false, ESP_ERR_NOT_SUPPORTED, err, TAG,
+                "unsupported bits per pixel"
+            );
+    }
+
+    if (config->reset_gpio_num >= 0) {
+        gpio_config_t io_conf = {
+            .mode = GPIO_MODE_OUTPUT,
+            .pin_bit_mask = 1ULL << config->reset_gpio_num,
+        };
+        ESP_GOTO_ON_ERROR(gpio_config(&io_conf), err, TAG, "reset gpio");
+    }
+
+    lcd->io = io;
+    lcd->reset_gpio = config->reset_gpio_num;
+    lcd->reset_level = config->flags.reset_active_high;
+
+    lcd->base.del = st7735s_del;
+    lcd->base.reset = st7735s_reset;
+    lcd->base.init = st7735s_init;
+    lcd->base.draw_bitmap = st7735s_draw_bitmap;
+    lcd->base.invert_color = st7735s_invert_color;
+    lcd->base.mirror = st7735s_mirror;
+    lcd->base.swap_xy = st7735s_swap_xy;
+    lcd->base.set_gap = st7735s_set_gap;
+    lcd->base.disp_on_off = st7735s_disp_on_off;
+    lcd->base.disp_sleep = st7735s_disp_sleep;
+
+    *ret_panel = &lcd->base;
+    return ESP_OK;
+
+err:
+    free(lcd);
+    return ret;
 }
